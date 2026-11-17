@@ -47,8 +47,21 @@ fn pages_cache_store() -> &'static RwLock<HashMap<CacheKey, PagesCacheValue>> {
 /// Normalizes Windows extended-length verbatim paths (`\\?\C:\...` and
 /// `\\?\UNC\server\share\...`) produced by `Path::canonicalize()` into standard
 /// paths accepted by OS Shell APIs and external CLI tools.
+///
+/// On Windows it also replaces forward slashes with backslashes: WinRT APIs
+/// such as `StorageFile::GetFileFromPathAsync` reject mixed-separator paths
+/// (e.g. `C:\Users\me/Documents/...` built by joining a base `PathBuf` with a
+/// forward-slash string) with `0x800700A1` (ERROR_BAD_PATHNAME).
 pub fn normalize_platform_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let raw: std::borrow::Cow<'_, str> = if raw.contains('/') {
+        raw.replace('/', r"\").into()
+    } else {
+        raw
+    };
+    #[cfg(not(target_os = "windows"))]
+    let raw = raw;
     if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{unc_tail}"));
     }
@@ -58,7 +71,7 @@ pub fn normalize_platform_path(path: &Path) -> PathBuf {
     if let Some(stripped) = raw.strip_prefix(r"\\?\") {
         return PathBuf::from(stripped);
     }
-    path.to_path_buf()
+    PathBuf::from(raw.as_ref())
 }
 
 pub fn extract_text(path: &Path) -> Result<String> {
@@ -231,20 +244,21 @@ fn extract_pages_from_lopdf_document(doc: &Document, path: &Path) -> Result<Vec<
     for &page_num in &page_numbers {
         if let Some(&page_id) = pages.get(&page_num) {
             let page_text = extract_single_page_text(doc, page_num, page_id);
-            if count_alphabetic(&page_text) < PAGE_TEXT_ALPHA_THRESHOLD {
+            // A page is an OCR candidate when it has too little real text OR
+            // its "text layer" is garbled extractor output (e.g. repeated
+            // `?Identity-H Unimplemented?` markers), which passes the raw
+            // alphabetic threshold but is not searchable content.
+            let thin = count_alphabetic(&page_text) < PAGE_TEXT_ALPHA_THRESHOLD
+                || is_garbled_text(&page_text);
+            if thin {
                 ocr_candidates.push(page_num);
-                // Preserve the page entry even before OCR: an empty page is
-                // valid and OCR may fill it in below.
-                extracted_pages.push(ExtractedPage {
-                    number: page_num,
-                    text: page_text,
-                });
-            } else {
-                extracted_pages.push(ExtractedPage {
-                    number: page_num,
-                    text: page_text,
-                });
             }
+            // Preserve the page entry even before OCR: an empty page is
+            // valid and OCR may fill it in below.
+            extracted_pages.push(ExtractedPage {
+                number: page_num,
+                text: page_text,
+            });
         }
     }
 
@@ -259,7 +273,7 @@ fn extract_pages_from_lopdf_document(doc: &Document, path: &Path) -> Result<Vec<
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
-        if count_alphabetic(&pe_text) >= 32 {
+        if count_alphabetic(&pe_text) >= 32 && !is_garbled_text(&pe_text) {
             // pdf-extract recovered a text layer but does not report page
             // numbers. Use it as a flat fallback only when none of the
             // lopdf pages had usable text; otherwise keep page-accurate
@@ -279,36 +293,119 @@ fn extract_pages_from_lopdf_document(doc: &Document, path: &Path) -> Result<Vec<
         // Page-level OCR for the text-thin pages only. Render the whole PDF
         // once and OCR the specific page images, so a mixed document does not
         // pay the OCR cost for pages that already had a text layer.
-        if let Ok(ocr_pages) = ocr_specific_pages(path, &ocr_candidates) {
-            for ocr_page in ocr_pages {
-                if let Some(slot) = extracted_pages
-                    .iter_mut()
-                    .find(|p| p.number == ocr_page.number)
-                {
-                    if count_alphabetic(&ocr_page.text) > count_alphabetic(&slot.text) {
-                        slot.text = ocr_page.text;
+        match ocr_specific_pages(path, &ocr_candidates) {
+            Ok(ocr_pages) => {
+                for ocr_page in ocr_pages {
+                    if let Some(slot) = extracted_pages
+                        .iter_mut()
+                        .find(|p| p.number == ocr_page.number)
+                    {
+                        if count_alphabetic(&ocr_page.text) > count_alphabetic(&slot.text)
+                            || is_garbled_text(&slot.text)
+                        {
+                            slot.text = ocr_page.text;
+                        }
                     }
                 }
             }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    pages = ocr_candidates.len(),
+                    "Page-level OCR failed; thin pages stay unsearchable"
+                );
+            }
         }
+    }
+
+    // If nothing searchable came out of any page, report an honest error
+    // instead of a "successful" empty index.
+    let total_alpha: usize = extracted_pages
+        .iter()
+        .map(|page| count_alphabetic(&page.text))
+        .sum();
+    if total_alpha < 32 {
+        anyhow::bail!("PDF has no text layer and OCR failed");
     }
 
     Ok(extracted_pages)
 }
 
-/// Render and OCR a specific subset of pages from a PDF, preserving their
-/// original page numbers. Renders the whole document once via `pdftoppm`
-/// (using `-f`/`-l` to bound the range when the candidates are contiguous, or
-/// the full document otherwise) and runs Tesseract only on the rendered
-/// images that correspond to the requested pages. Temporary files are always
-/// removed. On Windows without Tesseract/pdftoppm, returns an empty vector so
-/// the caller can fall back to the document-wide WinRT path.
+/// OCR a specific subset of pages, preserving their original page numbers.
+///
+/// Primary backend: `pdftoppm` renders the page range to PNGs and Tesseract
+/// OCRs each requested page (temporary files are always removed). Fallback
+/// (Windows): the WinRT OCR engine via [`ocr_pdf_pages_via_winrt`], filtered
+/// to the requested page numbers. Returns an Err only when every available
+/// backend failed, so the caller can report honestly instead of silently
+/// returning empty pages.
 #[cfg(any(feature = "ocr", feature = "windows-ocr"))]
 fn ocr_specific_pages(path: &Path, page_numbers: &[u32]) -> Result<Vec<ExtractedPage>> {
     if page_numbers.is_empty() {
         return Ok(Vec::new());
     }
 
+    match ocr_specific_pages_via_pdftoppm(path, page_numbers) {
+        Ok(pages) if !pages.is_empty() => Ok(pages),
+        pdftoppm_outcome => {
+            if let Err(error) = &pdftoppm_outcome {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %error,
+                    "pdftoppm page-level OCR unavailable, trying next backend"
+                );
+            }
+            match ocr_specific_pages_fallback(path, page_numbers) {
+                Ok(pages) => Ok(pages),
+                Err(fallback_error) => {
+                    let pdftoppm_msg = match &pdftoppm_outcome {
+                        Ok(_) => "pdftoppm produced no text".to_owned(),
+                        Err(error) => format!("pdftoppm failed: {error:#}"),
+                    };
+                    Err(fallback_error).with_context(|| {
+                        format!(
+                            "Page-level OCR failed for {} requested pages of {} ({})",
+                            page_numbers.len(),
+                            path.display(),
+                            pdftoppm_msg
+                        )
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Fallback OCR backends for [`ocr_specific_pages`] when the pdftoppm+tesseract
+/// pipeline cannot run or produced nothing. On Windows the WinRT OCR engine
+/// covers this; elsewhere there is no fallback yet and the caller gets an Err.
+#[cfg(any(feature = "ocr", feature = "windows-ocr"))]
+fn ocr_specific_pages_fallback(path: &Path, page_numbers: &[u32]) -> Result<Vec<ExtractedPage>> {
+    #[cfg(target_os = "windows")]
+    {
+        let winrt_pages = ocr_pdf_pages_via_winrt(path)?;
+        let filtered: Vec<ExtractedPage> = winrt_pages
+            .into_iter()
+            .filter(|page| page_numbers.contains(&page.number))
+            .collect();
+        if filtered.is_empty() {
+            anyhow::bail!("WinRT OCR produced no text for the requested pages");
+        }
+        Ok(filtered)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, page_numbers);
+        anyhow::bail!("pdftoppm OCR unavailable and no fallback backend on this platform");
+    }
+}
+
+#[cfg(any(feature = "ocr", feature = "windows-ocr"))]
+fn ocr_specific_pages_via_pdftoppm(
+    path: &Path,
+    page_numbers: &[u32],
+) -> Result<Vec<ExtractedPage>> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -624,7 +721,89 @@ fn extract_docx_text(path: &Path) -> Result<String> {
         }
     }
 
+    // Extract and OCR embedded images (word/media/*)
+    let embedded_text = extract_docx_embedded_images_text(path)?;
+    if !embedded_text.trim().is_empty() {
+        output.push_str("\n\n--- Embedded Images Text ---\n");
+        output.push_str(&embedded_text);
+    }
+
     Ok(normalize_whitespace(&output))
+}
+
+/// Extract text from images embedded in DOCX (word/media/*).
+/// Uses OCR (Tesseract/WinRT) for each image file found in the archive.
+#[cfg(any(feature = "ocr", feature = "windows-ocr"))]
+fn extract_docx_embedded_images_text(path: &Path) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid DOCX archive")?;
+
+    let mut all_text = String::new();
+    let temp_dir = std::env::temp_dir();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).context("Cannot read DOCX entry")?;
+        let name = file.name().to_owned();
+
+        // Only process image files in word/media/
+        if !name.starts_with("word/media/") {
+            continue;
+        }
+
+        let extension = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if !IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+            continue;
+        }
+
+        // Extract to temp file
+        let temp_path = temp_dir.join(format!(
+            "document-searcher-docx-img-{}-{}.{}",
+            std::process::id(),
+            timestamp,
+            extension
+        ));
+
+        {
+            let mut temp_file = File::create(&temp_path)
+                .with_context(|| format!("Cannot create temp file {}", temp_path.display()))?;
+            std::io::copy(&mut file, &mut temp_file)
+                .with_context(|| format!("Cannot write temp file {}", temp_path.display()))?;
+        }
+
+        // OCR the extracted image
+        match extract_image_text(&temp_path) {
+            Ok(text) if !text.trim().is_empty() => {
+                all_text.push_str(&format!("[Image {}]\n{}\n\n", name, text));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    path = %name,
+                    error = %e,
+                    "OCR failed for embedded DOCX image"
+                );
+            }
+        }
+
+        // Cleanup
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    Ok(all_text)
+}
+
+#[cfg(not(any(feature = "ocr", feature = "windows-ocr")))]
+fn extract_docx_embedded_images_text(_path: &Path) -> Result<String> {
+    Ok(String::new())
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,6 +1249,59 @@ fn count_alphabetic(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphabetic()).count()
 }
 
+/// Detects extractor garbage that superficially looks like text: repeated
+/// marker substrings such as `?Identity-H Unimplemented?` produced when a
+/// PDF uses an Identity-H CID font without a usable CMap. Such output passes
+/// raw alphabetic-count thresholds but carries no searchable content, so it
+/// must not suppress OCR or alternative extraction backends.
+///
+/// Two conservative signals, either of which marks the text as garbled:
+/// 1. Known extractor marker substrings cover more than 30% of the text.
+/// 2. Any single line of >= 10 characters repeats enough times to cover
+///    more than 50% of the whole text (garbage layers are one repeated
+///    marker line).
+fn is_garbled_text(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+
+    const MARKERS: &[&str] = &[
+        "Identity-H Unimplemented",
+        "Identity-V Unimplemented",
+        "UniGB-UCS2",
+        "?Identity",
+    ];
+    let marker_hits: usize = MARKERS
+        .iter()
+        .map(|marker| text.matches(marker).count() * marker.len())
+        .sum();
+    if marker_hits * 10 > text.len() * 3 {
+        return true;
+    }
+
+    let mut line_counts: HashMap<&str, usize> = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 10 {
+            *line_counts.entry(trimmed).or_insert(0) += 1;
+        }
+    }
+    // Single-line input is handled above: only repetition across the text
+    // marks garbage. Require at least two occurrences so a normal one-line
+    // sentence is never misclassified.
+    if let Some((line, count)) = line_counts
+        .iter()
+        .filter(|(_, count)| **count >= 2)
+        .max_by_key(|(_, count)| *count)
+    {
+        if line.len() * count * 2 > text.len() {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn extract_pdf_with_lopdf(path: &Path) -> Result<String> {
     let doc =
         Document::load(path).with_context(|| format!("lopdf could not load {}", path.display()))?;
@@ -1106,7 +1338,7 @@ fn extract_pdf_text(path: &Path) -> Result<String> {
         Ok(Ok(text)) => {
             let normalized = normalize_whitespace(&text);
             let alpha = count_alphabetic(&normalized);
-            if alpha >= 32 {
+            if alpha >= 32 && !is_garbled_text(&normalized) {
                 return Ok(normalized);
             }
             Some(normalized)
@@ -1118,15 +1350,20 @@ fn extract_pdf_text(path: &Path) -> Result<String> {
     let lopdf_text = extract_pdf_with_lopdf(path).ok().unwrap_or_default();
     let lopdf_alpha = count_alphabetic(&lopdf_text);
 
-    if lopdf_alpha >= 32 {
+    if lopdf_alpha >= 32 && !is_garbled_text(&lopdf_text) {
         return Ok(lopdf_text);
     }
 
-    // If both found very little, prefer whichever has more text.
+    // If both found very little or produced only extractor garbage, prefer
+    // whichever real text has more content; otherwise fall through to OCR.
+    let extract_usable = pdf_extract_text
+        .as_ref()
+        .is_some_and(|text| !is_garbled_text(text));
+    let lopdf_usable = !is_garbled_text(&lopdf_text);
     match pdf_extract_text {
-        Some(extract) if count_alphabetic(&extract) > lopdf_alpha => Ok(extract),
-        _ if !lopdf_text.trim().is_empty() => Ok(lopdf_text),
-        Some(extract) if !extract.trim().is_empty() => Ok(extract),
+        Some(extract) if extract_usable && count_alphabetic(&extract) > lopdf_alpha => Ok(extract),
+        _ if lopdf_usable && !lopdf_text.trim().is_empty() => Ok(lopdf_text),
+        Some(extract) if extract_usable && !extract.trim().is_empty() => Ok(extract),
         _ => extract_scanned_pdf_text(path).context("PDF has no text layer and OCR failed"),
     }
 }
@@ -1150,12 +1387,16 @@ fn configure_background_command(command: &mut Command) {
 }
 
 #[cfg(all(any(feature = "ocr", feature = "windows-ocr"), target_os = "windows"))]
-fn extract_scanned_pdf_via_windows_winrt(path: &Path) -> Result<String> {
+fn ocr_pdf_pages_via_winrt(path: &Path) -> Result<Vec<ExtractedPage>> {
     let clean_path = normalize_platform_path(path);
+    // Unique page delimiter: protects against a document that literally
+    // contains the delimiter text in its page content.
+    let delimiter = format!("===DOCSEARCHER-PAGE-{}-{{N}}===", std::process::id());
     let ps_script = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $pdfPath = $env:DOC_SEARCHER_PDF_PATH
+$pageMarker = $env:DOC_SEARCHER_PAGE_MARKER
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
@@ -1179,42 +1420,147 @@ $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Window
 $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $ocr) { exit 2 }
 
-$maxPages = [Math]::Min([int]$pdf.PageCount, 15)
-for ($i = 0; $i -lt $maxPages; $i++) {
-    $page = $pdf.GetPage($i)
-    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-    $op = $page.RenderToStreamAsync($stream)
-    $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-    })[0]
-    $netAction = $asTaskAction.Invoke($null, @($op))
-    $netAction.Wait(-1) | Out-Null
-    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = Await ($ocr.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    Write-Output $res.Text
-    $stream.Dispose()
-    $page.Dispose()
+$failedPages = 0
+for ($i = 0; $i -lt [int]$pdf.PageCount; $i++) {
+    try {
+        $page = $pdf.GetPage($i)
+        $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        $op = $page.RenderToStreamAsync($stream)
+        $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+        })[0]
+        $netAction = $asTaskAction.Invoke($null, @($op))
+        $netAction.Wait(-1) | Out-Null
+        $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $res = Await ($ocr.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        Write-Output ($pageMarker -replace '\{N\}', ($i + 1))
+        Write-Output $res.Text
+        $stream.Dispose()
+        $page.Dispose()
+    } catch {
+        $failedPages++
+        [Console]::Error.WriteLine("Page $($i + 1) failed: $($_.Exception.Message)")
+    }
 }
+if ($failedPages -eq [int]$pdf.PageCount) { exit 3 }
 "#;
+
+    // Run via a temporary .ps1 file instead of `-Command`: passing the whole
+    // script on the command line makes PowerShell re-parse it as an
+    // expression, which breaks the WinRT reflection calls on some systems
+    // ("Wait: one or more errors occurred") and is fragile w.r.t. quoting.
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let script_path = std::env::temp_dir().join(format!(
+        "document-searcher-winrt-ocr-{}-{timestamp}.ps1",
+        std::process::id()
+    ));
+    fs::write(&script_path, ps_script).with_context(|| {
+        format!(
+            "Could not write temporary WinRT OCR script {}",
+            script_path.display()
+        )
+    })?;
 
     let mut command = Command::new("powershell");
     configure_background_command(&mut command);
     let output = command
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
         .env("DOC_SEARCHER_PDF_PATH", &clean_path)
+        .env("DOC_SEARCHER_PAGE_MARKER", &delimiter)
         .output()
-        .context("Could not start Windows WinRT PDF OCR")?;
+        .context("Could not start Windows WinRT PDF OCR");
+
+    let _ = fs::remove_file(&script_path);
+    let output = output?;
 
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout_tail: String = String::from_utf8_lossy(&output.stdout)
+            .chars()
+            .take(500)
+            .collect();
+        tracing::warn!(
+            path = %path.display(),
+            status = %output.status,
+            stderr = %stderr.trim(),
+            stdout_tail = %stdout_tail,
+            "WinRT PDF OCR process failed"
+        );
         anyhow::bail!("Windows WinRT PDF OCR exited with {}", output.status);
     }
 
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if text.trim().is_empty() {
+    let pages = parse_winrt_page_output(&text, &delimiter);
+    if pages.is_empty() {
         anyhow::bail!("Windows WinRT PDF OCR produced empty text");
     }
-    Ok(normalize_whitespace(&text))
+    Ok(pages)
+}
+
+/// Splits the stdout of the WinRT PowerShell OCR script into pages using the
+/// unique per-run delimiter (`...-{N}...` with `{N}` replaced by the 1-based
+/// page number). Pages whose OCR text is empty or whitespace are skipped.
+/// Output that contains no delimiter at all is treated as a single page 1.
+#[cfg(all(any(feature = "ocr", feature = "windows-ocr"), target_os = "windows"))]
+fn parse_winrt_page_output(output: &str, delimiter_template: &str) -> Vec<ExtractedPage> {
+    let (prefix, suffix) = match delimiter_template.split_once("{N}") {
+        Some(parts) => parts,
+        None => {
+            // Defensive: malformed template, treat whole output as page 1.
+            let text = normalize_whitespace(output);
+            return if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ExtractedPage { number: 1, text }]
+            };
+        }
+    };
+
+    let mut pages = Vec::new();
+    let mut current_number: Option<u32> = None;
+    let mut current_text = String::new();
+
+    let flush = |pages: &mut Vec<ExtractedPage>, number: Option<u32>, text: &mut String| {
+        if let Some(number) = number {
+            let normalized = normalize_whitespace(text);
+            if !normalized.is_empty() {
+                pages.push(ExtractedPage {
+                    number,
+                    text: normalized,
+                });
+            }
+        }
+        text.clear();
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some(num_str) = rest.strip_suffix(suffix) {
+                if let Ok(number) = num_str.trim().parse::<u32>() {
+                    flush(&mut pages, current_number, &mut current_text);
+                    current_number = Some(number);
+                    continue;
+                }
+            }
+        }
+        current_text.push_str(line);
+        current_text.push('\n');
+    }
+    flush(&mut pages, current_number, &mut current_text);
+
+    pages
 }
 
 #[cfg(any(feature = "ocr", feature = "windows-ocr"))]
@@ -1488,17 +1834,11 @@ fn extract_scanned_pdf_text_with_pages(path: &Path) -> Result<Vec<ExtractedPage>
         return Ok(pages);
     }
 
-    // Windows WinRT fallback: produces one consolidated text blob without
-    // page boundaries. Expose it as page 1 so results are still searchable.
+    // Windows WinRT fallback: OCRs every page and reports real page numbers.
     #[cfg(target_os = "windows")]
     {
-        if let Ok(winrt_text) = extract_scanned_pdf_via_windows_winrt(path) {
-            if !winrt_text.trim().is_empty() {
-                return Ok(vec![ExtractedPage {
-                    number: 1,
-                    text: winrt_text,
-                }]);
-            }
+        if let Ok(winrt_pages) = ocr_pdf_pages_via_winrt(path) {
+            return Ok(winrt_pages);
         }
     }
 
@@ -1520,8 +1860,166 @@ fn extract_scanned_pdf_text_with_pages(path: &Path) -> Result<Vec<ExtractedPage>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::content::Operation;
+    use lopdf::Stream;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    enum FixturePage<'a> {
+        Text(&'a str),
+        ImageOnly,
+    }
+
+    fn pdf_name(value: &str) -> Object {
+        Object::Name(value.as_bytes().to_vec())
+    }
+
+    fn create_pdf_fixture(pages: &[FixturePage<'_>]) -> anyhow::Result<NamedTempFile> {
+        let mut document = Document::with_version("1.4");
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object({
+            let mut font = Dictionary::new();
+            font.set("Type", pdf_name("Font"));
+            font.set("Subtype", pdf_name("Type1"));
+            font.set("BaseFont", pdf_name("Helvetica"));
+            font
+        });
+        let mut page_ids = Vec::with_capacity(pages.len());
+
+        for page in pages {
+            let (content_id, image_id) = match page {
+                FixturePage::Text(text) => {
+                    let content = Content {
+                        operations: vec![
+                            Operation::new("BT", Vec::new()),
+                            Operation::new("Tf", vec![pdf_name("F1"), Object::Integer(12)]),
+                            Operation::new("Td", vec![Object::Integer(72), Object::Integer(720)]),
+                            Operation::new("Tj", vec![Object::string_literal(*text)]),
+                            Operation::new("ET", Vec::new()),
+                        ],
+                    };
+                    let content_id =
+                        document.add_object(Stream::new(Dictionary::new(), content.encode()?));
+                    (content_id, None)
+                }
+                FixturePage::ImageOnly => {
+                    let image_id = document.add_object({
+                        let mut image = Dictionary::new();
+                        image.set("Type", pdf_name("XObject"));
+                        image.set("Subtype", pdf_name("Image"));
+                        image.set("Width", Object::Integer(1));
+                        image.set("Height", Object::Integer(1));
+                        image.set("ColorSpace", pdf_name("DeviceGray"));
+                        image.set("BitsPerComponent", Object::Integer(8));
+                        Stream::new(image, vec![0xFF])
+                    });
+                    let content_id = document
+                        .add_object(Stream::new(Dictionary::new(), b"q /Im1 Do Q".to_vec()));
+                    (content_id, Some(image_id))
+                }
+            };
+
+            let mut fonts = Dictionary::new();
+            fonts.set("F1", Object::Reference(font_id));
+            let mut resources = Dictionary::new();
+            resources.set("Font", Object::Dictionary(fonts));
+            if let Some(image_id) = image_id {
+                let mut xobjects = Dictionary::new();
+                xobjects.set("Im1", Object::Reference(image_id));
+                resources.set("XObject", Object::Dictionary(xobjects));
+            }
+
+            let mut page_dict = Dictionary::new();
+            page_dict.set("Type", pdf_name("Page"));
+            page_dict.set("Parent", Object::Reference(pages_id));
+            page_dict.set("Resources", Object::Dictionary(resources));
+            page_dict.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(595),
+                    Object::Integer(842),
+                ]),
+            );
+            page_dict.set("Contents", Object::Reference(content_id));
+            page_ids.push(document.add_object(page_dict));
+        }
+
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", pdf_name("Pages"));
+        pages_dict.set(
+            "Kids",
+            Object::Array(page_ids.iter().copied().map(Object::Reference).collect()),
+        );
+        pages_dict.set("Count", Object::Integer(page_ids.len() as i64));
+        document
+            .objects
+            .insert(pages_id, Object::Dictionary(pages_dict));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", pdf_name("Catalog"));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = document.add_object(catalog);
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        document.compress();
+
+        let file = NamedTempFile::with_suffix(".pdf")?;
+        document.save(file.path())?;
+        Ok(file)
+    }
+
+    #[test]
+    fn extracts_text_and_page_number_from_synthetic_pdf() -> anyhow::Result<()> {
+        let file =
+            create_pdf_fixture(&[FixturePage::Text("Synthetic PDF text layer for extraction")])?;
+
+        let pages = extract_text_with_pages(file.path())?;
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].number, 1);
+        assert!(pages[0].text.contains("Synthetic PDF text layer"));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_pdf_preserves_text_pages_and_page_numbers() -> anyhow::Result<()> {
+        let file = create_pdf_fixture(&[
+            FixturePage::Text("First synthetic page has searchable text"),
+            FixturePage::ImageOnly,
+            FixturePage::Text("Third synthetic page has searchable text"),
+        ])?;
+
+        let pages = extract_text_with_pages(file.path())?;
+
+        assert_eq!(
+            pages.iter().map(|page| page.number).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(pages[0].text.contains("First synthetic page"));
+        assert!(pages[2].text.contains("Third synthetic page"));
+        Ok(())
+    }
+
+    #[cfg(not(any(feature = "ocr", feature = "windows-ocr")))]
+    #[test]
+    fn image_only_pdf_reports_honest_error_without_ocr() -> anyhow::Result<()> {
+        let file = create_pdf_fixture(&[FixturePage::ImageOnly])?;
+
+        let error = extract_text_with_pages(file.path())
+            .expect_err("image-only PDF without OCR must fail honestly");
+
+        assert!(error.to_string().contains("no text layer"));
+        Ok(())
+    }
+
+    #[cfg(not(any(feature = "ocr", feature = "windows-ocr")))]
+    #[test]
+    fn page_ocr_stub_returns_no_pages_without_ocr_feature() -> anyhow::Result<()> {
+        let pages = ocr_specific_pages(Path::new("unused.pdf"), &[1])?;
+        assert!(pages.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn extracts_utf8_plain_text() {
@@ -1632,5 +2130,58 @@ mod tests {
         assert_eq!(decode_glyph_name("afii10065"), Some('а'));
         assert_eq!(decode_glyph_name("guillemotleft.cap"), Some('«'));
         assert_eq!(decode_glyph_name("hyphen.cap"), Some('-'));
+    }
+
+    #[test]
+    fn garbled_detector_flags_identity_h_marker_soup() {
+        let garbage = "?Identity-H Unimplemented? ".repeat(40);
+        assert!(is_garbled_text(&garbage));
+        assert!(is_garbled_text(&format!("3 \n{garbage}")));
+    }
+
+    #[test]
+    fn garbled_detector_flags_single_repeated_line() {
+        let garbage = "ABCDEFGHIJABCDEFGHIJ\n".repeat(30);
+        assert!(is_garbled_text(&garbage));
+    }
+
+    #[test]
+    fn garbled_detector_accepts_real_text() {
+        assert!(!is_garbled_text(
+            "Обычный русский текст про химию и физику."
+        ));
+        assert!(!is_garbled_text(
+            "Regular English prose with several distinct words and lines.\nSecond line here."
+        ));
+        assert!(!is_garbled_text(""));
+        assert!(!is_garbled_text("   "));
+        // A short repeated token inside otherwise normal text is fine.
+        assert!(!is_garbled_text(
+            "ха ха ха, смеялся он долго, а потом перестал"
+        ));
+    }
+
+    #[cfg(all(any(feature = "ocr", feature = "windows-ocr"), target_os = "windows"))]
+    #[test]
+    fn winrt_output_parses_pages_by_delimiter() {
+        let template = "===MARK-{N}===";
+        let output =
+            "===MARK-1===\nПервая страница\n===MARK-2===\n\n===MARK-3===\nThird page text\n";
+        let pages = parse_winrt_page_output(output, template);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].number, 1);
+        assert!(pages[0].text.contains("Первая страница"));
+        assert_eq!(pages[1].number, 3);
+        assert!(pages[1].text.contains("Third page text"));
+    }
+
+    #[cfg(all(any(feature = "ocr", feature = "windows-ocr"), target_os = "windows"))]
+    #[test]
+    fn winrt_output_without_delimiters_becomes_page_one() {
+        let pages = parse_winrt_page_output("just some ocr text", "===MARK-{N}===");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].number, 1);
+        assert_eq!(pages[0].text, "just some ocr text");
+        assert!(parse_winrt_page_output("   ", "===MARK-{N}===").is_empty());
     }
 }

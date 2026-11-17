@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "skills": {
+    "rust-best-practices": {
+      "source": "majiayu000/spellbook",
+      "sourceType": "github",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "computedHash": "56a72a3d3915e49d94f50c711cf7ca6bdb29811e97390c95828db119aca7352a"
+    },
+    "rust-pro": {
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github",
+      "skillPath": "skills/rust-pro/SKILL.md",
+      "computedHash": "2fa5ad456b97f77abd9d212e9184f435a00dbb2f4eb652da1df92d30addff59a"
+    },
+    "rust-router": {
+      "source": "zhanghandong/rust-skills",
+      "sourceType": "github",
+      "skillPath": "skills/rust-router/SKILL.md",
+      "computedHash": "07a2d91775024525160057f9065a8fc0ec26453f0f3be06f38963cc374c9d8d4"
+    },
+    "rust-skills": {
+      "source": "leonardomso/rust-skills",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "eed1858cbf96b3fe03b1fc4efcca1819e01fc46c0676574840a3eebe45bc6864"
+    }
+  }
+}

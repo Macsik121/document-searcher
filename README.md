@@ -228,4 +228,5 @@ document-searcher/
             └── worker.rs              # Многопоточный Tokio-воркер (Debounce 300ms, JoinSet)
 ```
 
-* **[Единая спецификация и архитектура (BPMN, UML, ERD)](docs/document-searcher-documentation.md)** — полный технический справочник
+* **[Требования и Definition of Done](docs/REQUIREMENTS_AND_DEFINITION_OF_DONE.md)** — актуальный scope MVP, acceptance criteria, матрицы форматов и платформ, реестр evidence и условия завершения релиза.
+* **[Единая спецификация и архитектура (BPMN, UML, ERD)](docs/document-searcher-documentation.md)** — технический справочник; требования из старых документов считаются историческими, если они не перенесены в актуальный DoD.

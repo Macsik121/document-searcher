@@ -16,6 +16,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 
 use crate::model::actions::{WorkerCommand, WorkerEvent};
+use crate::model::extractor::normalize_platform_path;
 use crate::model::state::{AppState, FileEntry, SearchMatch, SearchStatus};
 use crate::model::worker::Worker;
 
@@ -214,6 +215,18 @@ impl Ui {
         self.set_status(SearchStatus::Error, Some(&error));
     }
 
+    /// Returns true only for files present in the current scan index.
+    ///
+    /// FR-10 security invariant: the "open file" action must never launch a
+    /// path that did not come from our own scan results.
+    fn is_indexed_file(&self, candidate: &Path) -> bool {
+        let normalized_candidate = normalize_platform_path(candidate);
+        self.state
+            .found_files
+            .iter()
+            .any(|entry| normalize_platform_path(&entry.absolute_path) == normalized_candidate)
+    }
+
     fn update_folder_labels(&self) {
         self.folder_label
             .set_label(&format!("Folder: {}", self.state.current_path.display()));
@@ -233,7 +246,6 @@ impl Ui {
             self.files_list.append(&file_row(file));
         }
     }
-
     fn render_results(&self) {
         Self::clear_list(&self.results_list);
         let visible = self.state.get_visible_results().to_vec();

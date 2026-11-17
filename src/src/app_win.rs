@@ -1337,9 +1337,9 @@ fn handle_client(
             // Body is comma-separated list of extensions (e.g. "docx,pdf,txt").
             // Normalize: strip leading dot, lowercase, dedupe, drop empties,
             // and keep only extensions the scanner/extractor actually support.
-            use crate::model::constants::ALL_SUPPORTED_EXTENSIONS;
+            use crate::model::constants::ALL_EXTENSIONS_WITH_IMAGES;
             let supported: std::collections::HashSet<&str> =
-                ALL_SUPPORTED_EXTENSIONS.iter().copied().collect();
+                ALL_EXTENSIONS_WITH_IMAGES.iter().copied().collect();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut extensions: Vec<String> = Vec::new();
             for raw in req.body.split(',') {
@@ -2115,8 +2115,8 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
   const extensionsDropdownList = document.getElementById("extensionsDropdownList");
   const extensionsSummary = document.getElementById("extensionsSummary");
 
-  // Supported file extensions - must match ALL_SUPPORTED_EXTENSIONS in scanner.rs
-  const ALL_EXTENSIONS = ["docx", "pdf", "txt", "md", "rs", "toml", "json", "xml", "html", "css", "js", "ts"];
+  // Supported file extensions - must match ALL_EXTENSIONS_WITH_IMAGES in constants.rs
+  const ALL_EXTENSIONS = ["docx", "pdf", "txt", "md", "rs", "toml", "json", "xml", "html", "css", "js", "ts", "png", "jpg", "jpeg", "tiff", "bmp"];
   let activeExtensions = new Set(["docx", "pdf"]); // Default: only docx and pdf
   let extensionsHydratedFromState = false;
 
